@@ -61,28 +61,42 @@ func (e *adxDataProducer) metricsDataPusher(ctx context.Context, metrics pmetric
 }
 
 func (e *adxDataProducer) ingestData(ctx context.Context, b []string) error {
-	// The ingest options declare the payload as gzip (azkustoingest.CompressionType(GZIP)). The client trusts that: it does not
-	// compress a payload declared as compressed, and a streaming request always carries Content-Encoding: gzip. Handing it plain
-	// JSON therefore made every streaming request fail with a 400 and the managed ingestor fall back to queued ingestion, which
-	// uploaded the uncompressed payload. So the payload has to be gzip here.
-	var compressed bytes.Buffer
-	zw := gzip.NewWriter(&compressed)
-	if _, err := zw.Write([]byte(strings.Join(b, nextline))); err != nil {
-		e.logger.Error("Error compressing data for ingestion.", zap.Error(err))
-		return err
-	}
-	if err := zw.Close(); err != nil {
+	// The ingest options declare the payload as gzip, so the Kusto client neither compresses it nor lets a streaming
+	// request go out without Content-Encoding: gzip. The payload must therefore be compressed here.
+	payload, err := gzipLines(b)
+	if err != nil {
 		e.logger.Error("Error compressing data for ingestion.", zap.Error(err))
 		return err
 	}
 
-	// A *bytes.Reader, not the buffer: when a queued upload fails the client seeks the reader back to the start and retries
-	// against another storage container, and a *bytes.Buffer cannot seek. It reuses the same bytes, so nothing is copied.
-	if _, err := e.ingestor.FromReader(ctx, bytes.NewReader(compressed.Bytes()), e.ingestOptions...); err != nil {
+	// A seekable reader is required: when a queued upload fails, the client seeks back to the start and retries
+	// against another storage container.
+	if _, err := e.ingestor.FromReader(ctx, bytes.NewReader(payload), e.ingestOptions...); err != nil {
 		e.logger.Error("Error performing managed data ingestion.", zap.Error(err))
 		return err
 	}
 	return nil
+}
+
+// gzipLines compresses the lines as newline-separated text without first joining them into a single string.
+func gzipLines(lines []string) ([]byte, error) {
+	var compressed bytes.Buffer
+	zw := gzip.NewWriter(&compressed)
+	var scratch []byte
+	for i, line := range lines {
+		scratch = scratch[:0]
+		if i > 0 {
+			scratch = append(scratch, nextline...)
+		}
+		scratch = append(scratch, line...)
+		if _, err := zw.Write(scratch); err != nil {
+			return nil, err
+		}
+	}
+	if err := zw.Close(); err != nil {
+		return nil, err
+	}
+	return compressed.Bytes(), nil
 }
 
 func (e *adxDataProducer) logsDataPusher(ctx context.Context, logData plog.Logs) error {
@@ -162,14 +176,7 @@ func newExporter(config *Config, logger *zap.Logger, telemetryDataType int, vers
 
 	var ingestor azkustoingest.Ingestor
 
-	var ingestOptions []azkustoingest.FileOption
-	ingestOptions = append(ingestOptions,
-		azkustoingest.FileFormat(azkustoingest.JSON),
-		azkustoingest.CompressionType(ingestoptions.GZIP))
-	// Expect that this mapping is already existent
-	if refOption := getMappingRef(config, telemetryDataType); refOption != nil {
-		ingestOptions = append(ingestOptions, refOption)
-	}
+	ingestOptions := getIngestOptions(config, telemetryDataType)
 	// The exporter could be configured to run in either modes. Using managedstreaming or batched queueing
 	if strings.EqualFold(config.IngestionType, managedIngestType) {
 		mi, err := createManagedStreamingIngestor(config, version, tableName)
@@ -189,6 +196,19 @@ func newExporter(config *Config, logger *zap.Logger, telemetryDataType int, vers
 		ingestor:      ingestor,
 		logger:        logger,
 	}, nil
+}
+
+// getIngestOptions returns the options for ingesting the gzip-compressed JSON lines produced by ingestData.
+func getIngestOptions(config *Config, telemetryDataType int) []azkustoingest.FileOption {
+	ingestOptions := []azkustoingest.FileOption{
+		azkustoingest.FileFormat(azkustoingest.JSON),
+		azkustoingest.CompressionType(ingestoptions.GZIP),
+	}
+	// Expect that this mapping is already existent
+	if refOption := getMappingRef(config, telemetryDataType); refOption != nil {
+		ingestOptions = append(ingestOptions, refOption)
+	}
+	return ingestOptions
 }
 
 // Fetches the corresponding ingestionRef if the mapping is provided
