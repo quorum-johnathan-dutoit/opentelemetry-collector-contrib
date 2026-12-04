@@ -9,6 +9,8 @@ import (
 	"context"
 	"io"
 	"math/rand/v2"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -207,6 +209,47 @@ func TestIngestedPayloadIsGzip(t *testing.T) {
 			assert.True(t, strings.HasPrefix(string(plain), "{"), "decompressed payload should be JSON lines")
 		})
 	}
+}
+
+// Runs the real Kusto streaming client with the exporter's ingest options against a fake cluster, so the request on
+// the wire must be gzip exactly once: neither plain JSON nor compressed again by the client.
+func TestStreamingRequestIsGzipOnce(t *testing.T) {
+	type streamRequest struct {
+		contentEncoding string
+		body            []byte
+	}
+	requests := make(chan streamRequest, 1)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/v1/rest/ingest/") {
+			body, _ := io.ReadAll(r.Body)
+			requests <- streamRequest{contentEncoding: r.Header.Get("Content-Encoding"), body: body}
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	kcsb := azkustodata.NewConnectionStringBuilder(server.URL).WithApplicationToken("app", "token")
+	ingestor, err := azkustoingest.NewStreaming(kcsb,
+		azkustoingest.WithDefaultDatabase("db"),
+		azkustoingest.WithDefaultTable("OTELMetrics"),
+		azkustoingest.WithHttpClient(server.Client()))
+	require.NoError(t, err)
+	defer ingestor.Close()
+
+	adxDataProducer := &adxDataProducer{
+		ingestor:      ingestor,
+		ingestOptions: getIngestOptions(&Config{}, metricsType),
+		logger:        zaptest.NewLogger(t),
+	}
+	require.NoError(t, adxDataProducer.metricsDataPusher(t.Context(), createMetricsData(5)))
+
+	req := <-requests
+	assert.Equal(t, "gzip", req.contentEncoding)
+	zr, err := gzip.NewReader(bytes.NewReader(req.body))
+	require.NoError(t, err)
+	plain, err := io.ReadAll(zr)
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(string(plain), "{"), "payload decompressed once should be JSON lines")
 }
 
 func TestIngestDataPropagatesContext(t *testing.T) {
